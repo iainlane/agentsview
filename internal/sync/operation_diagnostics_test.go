@@ -401,7 +401,8 @@ func TestSyncOperationYieldPreservesOwnershipTimingAndCounters(t *testing.T) {
 		}
 		require.Len(t, waiting, 1, "one heartbeat for the waiter")
 		assert.Equal(t, "0", waiting[0]["active_operation"], "yielded lock has no active operation")
-		assert.Equal(t, "untracked", waiting[0]["active_kind"], "yielded lock has no active kind")
+		assert.Equal(t, "none", waiting[0]["active_kind"], "yielded lock has no active kind")
+		assert.Equal(t, "duration", waiting[0]["active_running"], "yielded lock has no active running time")
 
 		// The sync that takes the yielded lock registers itself and clears
 		// ownership when it finishes.

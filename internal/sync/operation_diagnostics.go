@@ -110,10 +110,11 @@ func (op *syncOperation) acquiredLock() {
 
 // beforeYield hands diagnostic ownership over with the lock before it is
 // yielded to a waiting sync. It stops the running clock, starts a new wait
-// period, and clears the active operation so the sync that takes the lock
-// registers itself and waiters see the true holder while this operation
-// waits to reacquire. Call afterYield once the lock is held again: without
-// it, later progress is reported through the active operation and is lost.
+// period, and clears the active operation and the lock owner so the sync
+// that takes the lock registers itself and waiters see the true holder
+// while this operation waits to reacquire. Call afterYield once the lock
+// is held again: without it, later progress is reported through the
+// active operation and is lost.
 func (op *syncOperation) beforeYield() {
 	if op == nil {
 		return
@@ -129,12 +130,21 @@ func (op *syncOperation) beforeYield() {
 	op.waiting = now
 	op.mu.Unlock()
 	op.owner.active.CompareAndSwap(op, nil)
+	// The lock owner is cleared by Unlock as the lock changes hands, but
+	// clear our own registration here as well so the yielded state is
+	// coherent: while this operation waits, neither pointer names it.
+	if current := op.lock.owner.Load(); current != nil && current.operation == op.id {
+		op.lock.owner.Store(nil)
+	}
 }
 
 // afterYield restores diagnostic ownership after the lock is reacquired
 // following a yield. It resumes the running clock and counts the time spent
 // waiting as lock_wait, preserving the cumulative progress, counters and
-// durations recorded before the yield.
+// durations recorded before the yield. It also restores the instrumented
+// lock owner: reacquiring through yield registers an automatic owner
+// under the caller's function name, and waiters should see this
+// operation as the holder instead.
 func (op *syncOperation) afterYield() {
 	if op == nil {
 		return
@@ -149,6 +159,9 @@ func (op *syncOperation) afterYield() {
 	op.acquired = now
 	op.mu.Unlock()
 	op.owner.active.Store(op)
+	op.lock.owner.Store(&syncLockOwner{
+		operation: op.id, kind: op.scope.kind, acquired: now,
+	})
 }
 
 func (op *syncOperation) finish(ctx context.Context, err error) {
