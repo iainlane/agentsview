@@ -57,6 +57,7 @@ type syncOperationProgress struct {
 
 type syncOperation struct {
 	owner   *syncOperationDiagnostics
+	lock    *engineSyncLock
 	id      uint64
 	scope   syncOperationScope
 	started time.Time
@@ -85,6 +86,7 @@ func (e *Engine) beginSyncOperation(ctx context.Context, scope syncOperationScop
 	}
 	op := &syncOperation{
 		owner: &e.operationDiagnostics,
+		lock:  &e.syncMu,
 		id:    syncOperationSequence.Add(1), scope: scope, started: now, waiting: now,
 		report: report,
 		done:   make(chan struct{}), stopped: make(chan struct{}),
@@ -115,7 +117,16 @@ func (op *syncOperation) acquiredLock() {
 	op.acquired = now
 	op.progress.phase = "processing"
 	op.mu.Unlock()
+	op.registerLockOwner(now)
 	op.owner.active.Store(op)
+}
+
+// registerLockOwner replaces the automatic identity that the lock registered
+// on acquisition with this operation's ID and kind.
+func (op *syncOperation) registerLockOwner(acquired time.Time) {
+	op.lock.owner.Store(&syncLockOwner{
+		operation: op.id, kind: op.scope.kind, acquired: acquired,
+	})
 }
 
 // beforeYield hands diagnostic ownership over with the lock before it is
@@ -299,11 +310,12 @@ func (op *syncOperation) writeLog(ctx context.Context, state string, err error) 
 		progress.totalKnown, progress.updated, progress.unchanged, progress.errors, progress.deferred,
 	)
 	if acquired.IsZero() {
-		activeID, activeKind := uint64(0), syncOperationKind("untracked")
-		if active := op.owner.active.Load(); active != nil {
-			activeID, activeKind = active.id, active.scope.kind
+		activeID, activeKind, activeRunning := uint64(0), syncOperationKind("none"), time.Duration(0)
+		if active := op.lock.owner.Load(); active != nil {
+			activeID, activeKind = active.operation, active.kind
+			activeRunning = time.Since(active.acquired)
 		}
-		message += fmt.Sprintf(" active_operation=%d active_kind=%s", activeID, activeKind)
+		message += fmt.Sprintf(" active_operation=%d active_kind=%s active_running=%s", activeID, activeKind, activeRunning.Round(time.Millisecond))
 	}
 	log.Print(message)
 }
