@@ -348,6 +348,21 @@ func holdViaLockCtx(engine *Engine, observe func()) {
 	observe()
 }
 
+// lockOwnerIdentity is the part of the registered lock owner that tests can
+// predict. It is the zero value when no owner is registered.
+type lockOwnerIdentity struct {
+	operation uint64
+	kind      syncOperationKind
+}
+
+func registeredLockOwner(engine *Engine) lockOwnerIdentity {
+	owner := engine.syncMu.owner.Load()
+	if owner == nil {
+		return lockOwnerIdentity{}
+	}
+	return lockOwnerIdentity{operation: owner.operation, kind: owner.kind}
+}
+
 func TestEngineLockOwnerKindNamesTheCaller(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -516,7 +531,9 @@ func TestSyncOperationYieldPreservesOwnershipTimingAndCounters(t *testing.T) {
 		logs.take()
 
 		// Yield the lock: ownership clears and the running clock stops.
+		assert.Equal(t, lockOwnerIdentity{owner.id, "grouped_reconciliation"}, registeredLockOwner(engine), "the holder registers its own identity")
 		owner.beforeYield()
+		assert.Equal(t, lockOwnerIdentity{}, registeredLockOwner(engine), "yield must clear the lock owner before the lock changes hands")
 		engine.syncMu.Unlock()
 		assert.Nil(t, engine.operationDiagnostics.active.Load(), "yield must clear the active operation")
 		time.Sleep(30 * time.Second)
@@ -564,7 +581,9 @@ func TestSyncOperationYieldPreservesOwnershipTimingAndCounters(t *testing.T) {
 		// Reacquiring restores ownership, and later work reported through
 		// the active operation still lands on this operation.
 		engine.syncMu.Lock()
+		assert.Contains(t, registeredLockOwner(engine).kind, "TestSyncOperationYieldPreservesOwnershipTimingAndCounters", "reacquiring registers the calling function as the owner")
 		owner.afterYield()
+		assert.Equal(t, lockOwnerIdentity{owner.id, "grouped_reconciliation"}, registeredLockOwner(engine), "reacquiring must restore the instrumented lock owner")
 		assert.Same(t, owner, engine.operationDiagnostics.active.Load(), "reacquiring must restore the active operation")
 		engine.operationDiagnostics.active.Load().recordStats(SyncStats{Synced: 3})
 		owner.finish(ctx, nil)
@@ -739,6 +758,31 @@ func TestHandoffLiveReportsLiveWorkToItsOwnOperation(t *testing.T) {
 		updated[record["kind"]] = record["updated"]
 	}
 	assert.Equal(t, map[string]string{"watcher": "7", "full_sync": "3"}, updated)
+}
+
+func TestHandoffLiveRestoresPassAsLockOwner(t *testing.T) {
+	var engine Engine
+	pass := engine.beginSyncOperation(t.Context(), syncOperationScope{kind: "full_sync"})
+	engine.syncMu.Lock()
+	pass.acquiredLock()
+	passOwner := lockOwnerIdentity{pass.id, "full_sync"}
+	require.Equal(t, passOwner, registeredLockOwner(&engine))
+	var liveOwner lockOwnerIdentity
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		holdViaLockLive(&engine, func() {
+			liveOwner = registeredLockOwner(&engine)
+			liveOwner.operation = 0
+		})
+	}()
+	require.Eventually(t, engine.syncMu.liveWaiting, 10*time.Second, time.Millisecond)
+	require.True(t, engine.handoffLive(t.Context()))
+	requireReceiveWithin(t, done, 10*time.Second)
+	assert.Equal(t, lockOwnerIdentity{kind: "sync.holdViaLockLive"}, liveOwner, "the live caller is named by its function while it holds the lock")
+	assert.Equal(t, passOwner, registeredLockOwner(&engine), "the pass must be the lock owner again after the handoff")
+	pass.finish(t.Context(), nil)
+	engine.syncMu.Unlock()
 }
 
 func TestHandoffLiveDrainKeepsWatcherWorkOutOfPass(t *testing.T) {
